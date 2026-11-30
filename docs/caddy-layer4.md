@@ -1,6 +1,6 @@
 # Caddy layer4 (caddy-l4) for SmartLayerProxy
 
-Topology: Caddy on an AWS host terminates TLS for `scriptproxy2.percolate.one` and reverse-proxies HTTP to an SSH reverse tunnel (`127.0.0.1:9051` → Pi SLP HTTP). Raw TCP for the Web3E TcpBridge is fronted with [caddy-l4](https://github.com/mholt/caddy-l4), which prepends a **PROXY protocol v1** header and forwards through a second tunnel (`127.0.0.1:9052` → Pi SLP TCP).
+Topology: Caddy on the **Linode** host terminates TLS for `proxy.percolate.one` and `scriptproxy.percolate.one` and reverse-proxies HTTP to an SSH reverse tunnel (`127.0.0.1:9051` → Pi SLP HTTP). Raw TCP for the Web3E TcpBridge is fronted with [caddy-l4](https://github.com/mholt/caddy-l4), which prepends a **PROXY protocol v1** header and forwards through a second tunnel (`127.0.0.1:9052` → Pi SLP TCP).
 
 SLP ports (from `application.properties`):
 
@@ -10,14 +10,41 @@ SLP ports (from `application.properties`):
 | TCP bridge (`tcp.port`) | **8082** |
 | UDP (`udp.port`) | **8083** |
 
-Devices connect publicly to AWS **:8083** for TCP (layer4). That is *not* the SLP UDP port — it is the public TCP listener that Caddy forwards to the tunnel → SLP **8082**.
+Devices connect publicly to the Linode host **:8083** for TCP (layer4). That is *not* the SLP UDP port — it is the public TCP listener that Caddy forwards to the tunnel → SLP **8082**.
+
+## Production HTTPS site block (Linode)
+
+Both public API hostnames share **one** site block on 443. Caddy obtains and renews their certificates automatically (port **80** must remain reachable for ACME HTTP-01).
+
+```caddyfile
+proxy.percolate.one scriptproxy.percolate.one {
+	request_body {
+		max_size 10MB
+	}
+	reverse_proxy 127.0.0.1:9051 {
+		header_up X-Forwarded-For {remote_host}
+	}
+}
+```
+
+### Why `proxy.percolate.one` matters
+
+The NFT-gated garage door TokenScript runs in a JS engine that calls the API on **`proxy.percolate.one`** to get text. On **30 Nov 2026** the door app broke because `proxy.percolate.one` had been left unproxied after a Caddy edit. Keep both hostnames in this shared block whenever the HTTPS site config changes.
+
+### Gotcha: ambiguous site definition
+
+A hostname that appears in **two** site blocks makes Caddy fail with `ambiguous site definition`. Keep each hostname in **exactly one** block.
+
+### `scriptproxy2.percolate.one` (removable)
+
+`scriptproxy2.percolate.one` is a leftover test alias with no known client. It is safe to remove from DNS and from any Caddy config; do not re-add it to a second site block alongside the production hostnames.
 
 ## Cutover order
 
 1. **Deploy this SLP PR first** (PROXY protocol optional; direct connections unchanged).
 2. Confirm devices still connect without PROXY (shim / direct).
 3. Build Caddy with caddy-l4 and add the `layer4` block **with** `proxy_protocol v1`.
-4. Open AWS SG for TCP 8083 (and 443/80 as needed); point devices at the AWS host.
+4. Open firewall / security group for TCP 8083 (and 443/80 as needed); point devices at the Linode host.
 5. Verify telemetry shows real client IPs (not `::1`) on connect / `api_call` / `get_challenge_failed`.
 
 ## Build Caddy with xcaddy (Ubuntu)
@@ -55,9 +82,11 @@ caddy list-modules | grep layer4
 caddy version
 ```
 
-## Example Caddyfile
+## Example Caddyfile (layer4 + production HTTPS)
 
 Syntax verified against the current [caddy-l4 IMAPS / PROXY example](https://github.com/mholt/caddy-l4/blob/master/docs/examples/imaps_with_proxy_protocol.md) and [proxy handler docs](https://github.com/mholt/caddy-l4/blob/master/docs/handlers/proxy.md): `proxy_protocol v1` is set **inside** the `proxy` handler to *send* the header upstream.
+
+The HTTPS site block below matches production on Linode. The `layer4` app for public TCP **:8083 → tunnel 9052** is unchanged in role.
 
 ```caddyfile
 {
@@ -77,17 +106,13 @@ Syntax verified against the current [caddy-l4 IMAPS / PROXY example](https://git
 }
 
 # HTTPS API — TLS terminated here; X-Forwarded-For set to the real client
-scriptproxy2.percolate.one {
-	handle /api* {
-		reverse_proxy 127.0.0.1:9051 {
-			header_up X-Forwarded-For {remote_host}
-			header_up X-Forwarded-Proto {scheme}
-			header_up X-Forwarded-Host {host}
-		}
+# Both hostnames in one block (see "ambiguous site definition" gotcha above)
+proxy.percolate.one scriptproxy.percolate.one {
+	request_body {
+		max_size 10MB
 	}
-
-	handle {
-		respond 403
+	reverse_proxy 127.0.0.1:9051 {
+		header_up X-Forwarded-For {remote_host}
 	}
 }
 ```
@@ -97,20 +122,21 @@ Notes:
 - SLP trusts PROXY / XFF only from loopback by default (`PROXY_PROTOCOL_TRUSTED=127.0.0.1,::1`). The SSH tunnel makes the immediate peer loopback on the Pi.
 - Deploy SLP **before** enabling `proxy_protocol v1`. If Caddy sends PROXY and SLP is old, the device opcode stream will be corrupted.
 - To disable PROXY temporarily, remove the `proxy_protocol v1` line; SLP will treat the first bytes as application data.
+- Local-only examples stay in `Caddyfile.example` (`:8080`); that file is not the Linode production config.
 
 ## autossh on the Raspberry Pi
 
-Forward AWS localhost ports to SLP on the Pi (adjust user/host):
+Forward Linode localhost ports to SLP on the Pi (adjust user/host):
 
 ```bash
-# HTTP: AWS :9051 → Pi SLP :8081
-# TCP:  AWS :9052 → Pi SLP :8082
+# HTTP: Linode :9051 → Pi SLP :8081
+# TCP:  Linode :9052 → Pi SLP :8082
 autossh -M 0 -N \
   -o ServerAliveInterval=30 \
   -o ServerAliveCountMax=3 \
   -R 9051:127.0.0.1:8081 \
   -R 9052:127.0.0.1:8082 \
-  ubuntu@YOUR_AWS_HOST
+  ubuntu@YOUR_LINODE_HOST
 ```
 
 SLP env on the Pi (optional overrides):
@@ -124,17 +150,17 @@ PROXY_PROTOCOL_UNTRUSTED=ignore
 
 HTTP XFF is accepted when the immediate peer is in that trusted list (loopback through the tunnel). Legacy `TRUST_PROXY=true` still trusts XFF from any peer.
 
-## AWS security group
+## Firewall / security group
 
 | Direction | Port | Source | Purpose |
 |-----------|------|--------|---------|
-| Inbound | 443 | 0.0.0.0/0 (::/0) | HTTPS for `scriptproxy2.percolate.one` |
-| Inbound | 80 | 0.0.0.0/0 | ACME / HTTP→HTTPS (if used) |
+| Inbound | 443 | 0.0.0.0/0 (::/0) | HTTPS for `proxy.percolate.one` / `scriptproxy.percolate.one` |
+| Inbound | 80 | 0.0.0.0/0 | ACME HTTP-01 (required for automatic certs) |
 | Inbound | 8083 | 0.0.0.0/0 or device nets | Public TCP bridge (caddy-l4) |
 | Inbound | 22 | admin IPs only | SSH / autossh from Pi |
 | Outbound | * | as needed | Default OK |
 
-Do **not** expose 9051/9052 publicly — they should bind to `127.0.0.1` on the AWS host via `-R`.
+Do **not** expose 9051/9052 publicly — they should bind to `127.0.0.1` on the Linode host via `-R`.
 
 ## Verify
 
