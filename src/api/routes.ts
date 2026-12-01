@@ -19,7 +19,7 @@ import {
 import { loadConfig } from '../config';
 import { FirmwareVersionParser } from '../service/FirmwareVersionParser';
 import { deriveHttpClientIpFromRequest, IpRateCounter } from '../util/ip';
-import type { GetChallengeFailReason } from '../service/TelemetryService';
+import type { GetChallengeFailReason, LiveConnectionInfo } from '../service/TelemetryService';
 
 const CHECK_CONNECTION_INTERVAL_MS = 5 * 60 * 1000;
 /** In-memory getChallenge request counts per client IP (success + failure). */
@@ -52,6 +52,77 @@ function classifyGetChallengeFailure(response: string): GetChallengeFailReason {
   if (response === '') return 'empty_response';
   if (response === 'API send error') return 'bad_response';
   return 'bad_response';
+}
+
+/**
+ * Deduped live TCP+UDP device list (same uniqueness rules as /api/badge/devices).
+ * Prefer TCP details when a device appears on both transports.
+ */
+function collectLiveConnections(
+  tcpService: ASyncTCPService,
+  service: ASyncService
+): LiveConnectionInfo[] {
+  const byAddress = new Map<string, LiveConnectionInfo>();
+
+  try {
+    const udpDevices =
+      typeof (service as any).getConnectedDevices === 'function'
+        ? service.getConnectedDevices()
+        : [];
+    for (const d of udpDevices) {
+      byAddress.set(d.address.toLowerCase(), {
+        address: d.address.toLowerCase(),
+        protocol: 'UDP',
+        sessionStart: d.sessionStart,
+        lastHeard: d.lastHeard,
+        keepalivesSent: d.keepalivesSent,
+        keepalivesAnswered: d.keepalivesAnswered,
+      });
+    }
+
+    // Fallback for older test mocks that only expose addressToClient
+    if (udpDevices.length === 0) {
+      const map = (service as any).addressToClient;
+      if (map && typeof map[Symbol.iterator] === 'function') {
+        for (const [addr, instances] of map) {
+          if (!Array.isArray(instances) || instances.length === 0) continue;
+          const latest = instances[instances.length - 1];
+          if (!latest?.validated) continue;
+          const now = Date.now();
+          byAddress.set(String(addr).toLowerCase(), {
+            address: String(addr).toLowerCase(),
+            protocol: 'UDP',
+            sessionStart: latest.getSessionStart?.() ?? latest.sessionStart ?? now,
+            lastHeard: latest.getLastHeard?.() ?? latest.lastHeard ?? now,
+            keepalivesSent: latest.keepalivesSent ?? 0,
+            keepalivesAnswered: latest.keepalivesAnswered ?? 0,
+          });
+        }
+      }
+    }
+  } catch {
+    // UDP tracking unavailable in some test setups
+  }
+
+  for (const d of tcpService.getConnectedDevices()) {
+    const addr = d.address.toLowerCase();
+    const now = Date.now();
+    byAddress.set(addr, {
+      address: addr,
+      protocol: 'TCP',
+      sessionStart: d.sessionStart ?? now,
+      lastHeard: d.lastHeard ?? now,
+      keepalivesSent: d.keepalivesSent ?? 0,
+      keepalivesAnswered: d.keepalivesAnswered ?? 0,
+      lastRttMs: d.lastRttMs,
+      avgRttMs: d.avgRttMs,
+      project: d.project,
+      semver: d.semver,
+      firmwareVersion: d.firmwareVersion,
+    });
+  }
+
+  return [...byAddress.values()].sort((a, b) => a.address.localeCompare(b.address));
 }
 
 function parseQueryParams(req: Request): Record<string, string[]> {
@@ -1303,6 +1374,20 @@ export function createRouter(service: ASyncService, tcpService: ASyncTCPService)
     }
   });
 
+  router.get('/telemetry/devices/connected', telemetryAuthMiddleware, (req, res) => {
+    try {
+      const devices = collectLiveConnections(tcpService, service);
+      res.json({
+        devices,
+        count: devices.length,
+        serverTime: Date.now(),
+      });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: 'Internal error' });
+    }
+  });
+
   router.get('/telemetry/devices/silent', telemetryAuthMiddleware, (req, res) => {
     try {
       const cadenceMultiplier = req.query.cadenceMultiplier 
@@ -1318,15 +1403,20 @@ export function createRouter(service: ASyncService, tcpService: ASyncTCPService)
         return;
       }
 
+      const live = collectLiveConnections(tcpService, service);
+      const liveAddresses = live.map((d) => d.address);
+
       const silentDevices = telemetry.getSilentDevices({
         cadenceMultiplier,
         minSilenceMs,
         includeRetired,
+        liveAddresses,
       });
 
       res.json({ 
         devices: silentDevices,
         params: { cadenceMultiplier, minSilenceMs, includeRetired },
+        liveConnectedCount: liveAddresses.length,
         serverTime: Date.now(),
       });
     } catch (err) {
@@ -1804,29 +1894,8 @@ export function createRouter(service: ASyncService, tcpService: ASyncTCPService)
 
   router.get('/badge/devices', (_req, res) => {
     try {
-      const tcpDevices = tcpService.getConnectedDevices();
-      
-      let udpCount = 0;
-      const udpAddresses = new Set<string>();
-      try {
-        const serviceAny = service as any;
-        if (serviceAny.addressToClient && typeof serviceAny.addressToClient.size === 'number') {
-          for (const [addr, instances] of serviceAny.addressToClient) {
-            if (Array.isArray(instances) && instances.length > 0) {
-              const latest = instances[instances.length - 1];
-              if (latest?.validated) {
-                udpAddresses.add(addr);
-              }
-            }
-          }
-          udpCount = udpAddresses.size;
-        }
-      } catch {
-        // UDP tracking not available
-      }
-
-      const tcpAddresses = new Set(tcpDevices.map(d => d.address.toLowerCase()));
-      const totalUnique = new Set([...tcpAddresses, ...udpAddresses]).size;
+      // Public badge stays count-only — never include addresses/IPs.
+      const totalUnique = collectLiveConnections(tcpService, service).length;
 
       res.set({
         'Cache-Control': 'max-age=60',

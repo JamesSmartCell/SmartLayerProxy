@@ -341,6 +341,8 @@ If R2 not configured, firmware endpoints return 503.
 |----------|-------------|
 | `GET /api/telemetry/system?since=<ISO-time>` | System-wide metrics (uptime, total devices, API calls, active devices) |
 | `GET /api/telemetry/devices?since=<ISO-time>` | Metrics for all devices |
+| `GET /api/telemetry/devices/connected` | Live TCP/UDP sessions (session start, lastHeard, keepalive stats). Auth required; addresses included |
+| `GET /api/telemetry/devices/silent` | Expected-but-missing devices (excludes live connections; silence from lastHeard) |
 | `GET /api/telemetry/devices/:address?since=<ISO-time>` | Metrics for a specific device by Ethereum address |
 | `GET /api/telemetry/methods?limit=10&since=<ISO-time>` | Top API methods by usage count |
 | `GET /api/telemetry/events?since=<ISO-time>&device=<addr>&limit=100&offset=0` | Paginated raw event log (connect/disconnect/API calls) |
@@ -348,6 +350,7 @@ If R2 not configured, firmware endpoints return 503.
 **Telemetry Features:**
 - **Persistence**: Events stored in SQLite, configurable retention (default 30 days)
 - **Connection tracking**: Records device connections with protocol (UDP/TCP/BOTH) and IP address
+- **Keepalive / lastHeard**: In-memory + registry `last_heard` updated on any inbound data (including 0x06 replies); per-session sent/answered counts and RTT aggregated (not one event per keepalive)
 - **Disconnect tracking**: Tracks disconnect events with reason (timeout, socket_error, auth_failure, signature_failure, client_close, terminated)
 - **Session metrics**: Calculates session durations, uptime percentage, reconnect intervals (median & p95)
 - **API metrics**: Success/failure rates, response times, method usage statistics

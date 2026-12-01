@@ -139,8 +139,8 @@ describe('Silent Device Detection', () => {
       const oneHourAgo = now - 60 * 60 * 1000;
       
       telemetry['db'].prepare(
-        'INSERT INTO device_registry (device, first_seen, last_seen, retired) VALUES (?, ?, ?, 0)'
-      ).run(device, oneHourAgo, oneHourAgo);
+        'INSERT INTO device_registry (device, first_seen, last_seen, last_heard, retired) VALUES (?, ?, ?, ?, 0)'
+      ).run(device, oneHourAgo, oneHourAgo, oneHourAgo);
       
       telemetry['db'].prepare(
         'INSERT INTO device_events (timestamp, device, event_type, protocol) VALUES (?, ?, ?, ?)'
@@ -155,6 +155,7 @@ describe('Silent Device Detection', () => {
       const silent = silentDevices.find(d => d.address === device);
       expect(silent).toBeDefined();
       expect(silent?.silentDurationMs).toBeGreaterThan(30 * 60 * 1000);
+      expect(silent?.lastHeard).toBe(oneHourAgo);
     });
 
     it('should not detect recently active device', () => {
@@ -170,13 +171,104 @@ describe('Silent Device Detection', () => {
       expect(silent).toBeUndefined();
     });
 
+    it('should not flag a live-connected device with an old connect timestamp', () => {
+      // Regression: garage door long-lived TCP session (keepalive) was flagged
+      // silent because last_seen was the connect time ~10h earlier.
+      const device = '0xb1a6929c36c0ad999806a96dfe718777e650f395';
+      const tenHoursAgo = Date.now() - 10 * 60 * 60 * 1000;
+
+      telemetry['db'].prepare(
+        'INSERT INTO device_registry (device, first_seen, last_seen, last_heard, retired) VALUES (?, ?, ?, ?, 0)'
+      ).run(device, tenHoursAgo, tenHoursAgo, tenHoursAgo);
+
+      telemetry['db'].prepare(
+        'INSERT INTO device_events (timestamp, device, event_type, protocol, firmware_version) VALUES (?, ?, ?, ?, ?)'
+      ).run(tenHoursAgo, device, 'connect', 'TCP', 'garagedoor@1.2.10');
+
+      const withoutLive = telemetry.getSilentDevices({
+        minSilenceMs: 15 * 60 * 1000,
+      });
+      expect(withoutLive.find(d => d.address === device)).toBeDefined();
+
+      const withLive = telemetry.getSilentDevices({
+        minSilenceMs: 15 * 60 * 1000,
+        liveAddresses: [device],
+      });
+      expect(withLive.find(d => d.address === device)).toBeUndefined();
+    });
+
+    it('should use lastHeard (not last connect) for silence duration', () => {
+      const device = '0xabc123';
+      const tenHoursAgo = Date.now() - 10 * 60 * 60 * 1000;
+      const twoMinutesAgo = Date.now() - 2 * 60 * 1000;
+
+      telemetry['db'].prepare(
+        'INSERT INTO device_registry (device, first_seen, last_seen, last_heard, retired) VALUES (?, ?, ?, ?, 0)'
+      ).run(device, tenHoursAgo, tenHoursAgo, twoMinutesAgo);
+
+      telemetry['db'].prepare(
+        'INSERT INTO device_events (timestamp, device, event_type, protocol) VALUES (?, ?, ?, ?)'
+      ).run(tenHoursAgo, device, 'connect', 'TCP');
+
+      const silentDevices = telemetry.getSilentDevices({
+        minSilenceMs: 15 * 60 * 1000,
+      });
+
+      expect(silentDevices.find(d => d.address === device)).toBeUndefined();
+    });
+
+    it('should track keepalive aggregates without per-keepalive events', () => {
+      const device = '0xabc123';
+      telemetry.recordDeviceConnection(device, 'TCP', '192.168.1.1');
+      telemetry.recordKeepaliveSent(device);
+      telemetry.recordKeepaliveSent(device);
+      telemetry.recordKeepaliveAnswered(device, Date.now(), 42);
+      telemetry.recordKeepaliveAnswered(device, Date.now(), 50);
+
+      const before = telemetry.getEvents({ device, limit: 100 });
+      expect(before.events.every(e => e.eventType !== 'keepalive')).toBe(true);
+
+      const stats = telemetry.getSessionKeepaliveStats(device);
+      expect(stats?.keepalivesSent).toBe(2);
+      expect(stats?.keepalivesAnswered).toBe(2);
+      expect(stats?.lastRttMs).toBe(50);
+
+      telemetry.recordDeviceDisconnect(device, 'client_close', '192.168.1.1', {
+        lastHeard: Date.now(),
+        keepalivesSent: 2,
+        keepalivesAnswered: 2,
+        lastRttMs: 50,
+      });
+
+      const reg = telemetry['db'].prepare(
+        'SELECT last_session_keepalives_sent, last_session_keepalives_answered, last_rtt_ms, last_heard FROM device_registry WHERE device = ?'
+      ).get(device) as any;
+      expect(reg.last_session_keepalives_sent).toBe(2);
+      expect(reg.last_session_keepalives_answered).toBe(2);
+      expect(reg.last_rtt_ms).toBe(50);
+      expect(reg.last_heard).toBeGreaterThan(0);
+
+      const after = telemetry.getEvents({ device, limit: 100 });
+      expect(after.events.filter(e => e.eventType === 'connect' || e.eventType === 'disconnect').length).toBe(2);
+    });
+
+    it('computeExpectedReconnectMs floors at minSilenceMs', () => {
+      expect(
+        telemetry.computeExpectedReconnectMs({ medianReconnectTime: 1000 }, 3, 15 * 60 * 1000)
+      ).toBe(15 * 60 * 1000);
+
+      expect(
+        telemetry.computeExpectedReconnectMs({ medianReconnectTime: 10 * 60 * 1000 }, 3, 15 * 60 * 1000)
+      ).toBe(30 * 60 * 1000);
+    });
+
     it('should exclude retired devices by default', () => {
       const device = '0xabc123';
       const oneHourAgo = Date.now() - 60 * 60 * 1000;
       
       telemetry['db'].prepare(
-        'INSERT INTO device_registry (device, first_seen, last_seen, retired) VALUES (?, ?, ?, 1)'
-      ).run(device, oneHourAgo, oneHourAgo);
+        'INSERT INTO device_registry (device, first_seen, last_seen, last_heard, retired) VALUES (?, ?, ?, ?, 1)'
+      ).run(device, oneHourAgo, oneHourAgo, oneHourAgo);
       
       telemetry['db'].prepare(
         'INSERT INTO device_events (timestamp, device, event_type, protocol) VALUES (?, ?, ?, ?)'
@@ -196,8 +288,8 @@ describe('Silent Device Detection', () => {
       const oneHourAgo = Date.now() - 60 * 60 * 1000;
       
       telemetry['db'].prepare(
-        'INSERT INTO device_registry (device, first_seen, last_seen, retired) VALUES (?, ?, ?, 1)'
-      ).run(device, oneHourAgo, oneHourAgo);
+        'INSERT INTO device_registry (device, first_seen, last_seen, last_heard, retired) VALUES (?, ?, ?, ?, 1)'
+      ).run(device, oneHourAgo, oneHourAgo, oneHourAgo);
       
       telemetry['db'].prepare(
         'INSERT INTO device_events (timestamp, device, event_type, protocol) VALUES (?, ?, ?, ?)'
@@ -218,8 +310,8 @@ describe('Silent Device Detection', () => {
       const oneHourAgo = Date.now() - 60 * 60 * 1000;
       
       telemetry['db'].prepare(
-        'INSERT INTO device_registry (device, first_seen, last_seen, retired) VALUES (?, ?, ?, 0)'
-      ).run(device, oneHourAgo, oneHourAgo);
+        'INSERT INTO device_registry (device, first_seen, last_seen, last_heard, retired) VALUES (?, ?, ?, ?, 0)'
+      ).run(device, oneHourAgo, oneHourAgo, oneHourAgo);
       
       telemetry['db'].prepare(
         'INSERT INTO device_events (timestamp, device, event_type, protocol) VALUES (?, ?, ?, ?)'
@@ -242,8 +334,8 @@ describe('Silent Device Detection', () => {
       const oneHourAgo = Date.now() - 60 * 60 * 1000;
       
       telemetry['db'].prepare(
-        'INSERT INTO device_registry (device, first_seen, last_seen, retired) VALUES (?, ?, ?, 0)'
-      ).run(device, oneHourAgo, oneHourAgo);
+        'INSERT INTO device_registry (device, first_seen, last_seen, last_heard, retired) VALUES (?, ?, ?, ?, 0)'
+      ).run(device, oneHourAgo, oneHourAgo, oneHourAgo);
       
       telemetry['db'].prepare(
         'INSERT INTO device_events (timestamp, device, event_type, protocol) VALUES (?, ?, ?, ?)'
@@ -271,8 +363,8 @@ describe('Silent Device Detection', () => {
       
       for (const [device, time] of [[device1, twoHoursAgo], [device2, oneHourAgo]]) {
         telemetry['db'].prepare(
-          'INSERT INTO device_registry (device, first_seen, last_seen, retired) VALUES (?, ?, ?, 0)'
-        ).run(device, time, time);
+          'INSERT INTO device_registry (device, first_seen, last_seen, last_heard, retired) VALUES (?, ?, ?, ?, 0)'
+        ).run(device, time, time, time);
         
         telemetry['db'].prepare(
           'INSERT INTO device_events (timestamp, device, event_type, protocol) VALUES (?, ?, ?, ?)'

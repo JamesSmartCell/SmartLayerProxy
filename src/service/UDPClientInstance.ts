@@ -10,6 +10,12 @@ export class UDPClientInstance {
   IPAddress: string;
   port: number;
   validationTime: number;
+  /** First validated time for this UDP session. */
+  sessionStart: number;
+  /** Last inbound UDP packet (auth, API return, or ping). */
+  lastHeard: number;
+  keepalivesSent = 0;
+  keepalivesAnswered = 0;
   sessionToken: Buffer;
   unknownCount = 0;
   validated = false;
@@ -22,8 +28,29 @@ export class UDPClientInstance {
   constructor(ipAddress: string, port: number, _eAddress: string) {
     this.IPAddress = ipAddress;
     this.port = port;
-    this.validationTime = Date.now();
+    const now = Date.now();
+    this.validationTime = now;
+    this.sessionStart = now;
+    this.lastHeard = now;
     this.sessionToken = Buffer.alloc(0);
+  }
+
+  /** Mark inbound activity; optionally treat as client ping (UDP keepalive). */
+  noteHeard(isPing = false): void {
+    const now = Date.now();
+    this.lastHeard = now;
+    this.validationTime = now;
+    if (isPing) {
+      this.keepalivesAnswered++;
+    }
+  }
+
+  getLastHeard(): number {
+    return this.lastHeard;
+  }
+
+  getSessionStart(): number {
+    return this.sessionStart;
   }
 
   generateNewSessionToken(): bigint {
@@ -85,7 +112,12 @@ export class UDPClientInstance {
   }
 
   setValidationTime(): void {
-    this.validationTime = Date.now();
+    const now = Date.now();
+    this.validationTime = now;
+    this.lastHeard = now;
+    if (!this.sessionStart || this.sessionStart > now) {
+      this.sessionStart = now;
+    }
   }
 
   sendToClient(origin: string, method: string, argMap: MultiValueMap): number {

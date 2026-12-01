@@ -24,10 +24,23 @@ import {
 
 // ESP TcpBridge treats 5 minutes without a server packet as a dead session, and
 // it checks that *before* reading the inbound 0x06. Send keepalives sooner.
-const KEEPALIVE_INTERVAL_MS = 2 * 60 * 1000;
 const UNAUTH_GRACE_MS = 30 * 1000;
 const MAX_TCP_CLIENTS = 64;
 const HEX_RE = /^[0-9a-fA-F]*$/;
+
+export interface ConnectedDeviceInfo {
+  address: string;
+  protocol: 'TCP';
+  project?: string;
+  semver?: string;
+  firmwareVersion?: string;
+  sessionStart: number;
+  lastHeard: number;
+  keepalivesSent: number;
+  keepalivesAnswered: number;
+  lastRttMs?: number;
+  avgRttMs?: number;
+}
 
 const OPCODE_AUTH_LEGACY = 0x07;
 const OPCODE_AUTH_WITH_VERSION = 0x09;
@@ -132,11 +145,16 @@ export class ASyncTCPService implements TCPCallback {
 
   /** In-memory tracking of update notification attempts (device+version -> attempt info) */
   private updateNotifyAttempts = new Map<string, UpdateNotifyAttempt>();
+  private keepaliveIntervalMs: number;
+  private connectionCleanupMs: number;
 
   constructor() {
-    this.ipPinMode = loadConfig().ipPinMode;
+    const config = loadConfig();
+    this.ipPinMode = config.ipPinMode;
+    this.keepaliveIntervalMs = config.tcpKeepaliveIntervalMs;
+    this.connectionCleanupMs = config.tcpConnectionCleanupMs;
     this.startServer();
-    setInterval(() => this.sendKeepAlive(), KEEPALIVE_INTERVAL_MS);
+    setInterval(() => this.sendKeepAlive(), this.keepaliveIntervalMs);
   }
 
   private startServer(): void {
@@ -151,7 +169,7 @@ export class ASyncTCPService implements TCPCallback {
       const index = this.clientIndex++;
       const peerIp = normalizeRemoteIp(socket.remoteAddress);
       console.log('New client connected: #' + index, peerIp);
-      const client = new TCPClient(socket, this, index);
+      const client = new TCPClient(socket, this, index, this.connectionCleanupMs);
       this.clientIndexList.set(index, client);
       void this.beginClient(socket, client, index, peerIp);
     });
@@ -248,12 +266,14 @@ export class ASyncTCPService implements TCPCallback {
       // Probes never log in — drop them quickly. Do not use empty address as a
       // reason to kill a device that already authenticated.
       if (!client.getAddress()) {
-        if (Date.now() - client.getLastConnection() > UNAUTH_GRACE_MS) {
+        if (Date.now() - client.getLastHeard() > UNAUTH_GRACE_MS) {
           client.terminate();
         }
         continue;
       }
       client.sendKeepAlive();
+      const addr = client.getAddress().toLowerCase();
+      this.telemetry.recordKeepaliveSent(addr);
       } catch (err) {
         console.error('Keepalive #' + index, err instanceof Error ? err.message : err);
       }
@@ -280,7 +300,20 @@ export class ASyncTCPService implements TCPCallback {
   private isQuiet(index: number): boolean {
     const existing = this.clientIndexList.get(index);
     if (!existing) return true;
-    return Date.now() - existing.getLastConnection() > 20_000;
+    return Date.now() - existing.getLastHeard() > 20_000;
+  }
+
+  /** Touch telemetry lastHeard for an authenticated inbound packet. */
+  private noteInboundActivity(client: TCPClient, keepaliveReply = false): void {
+    const addr = client.getAddress()?.toLowerCase();
+    if (!addr) return;
+    const heardAt = client.getLastHeard();
+    if (keepaliveReply) {
+      const rtt = client.markKeepaliveAnswered();
+      this.telemetry.recordKeepaliveAnswered(addr, heardAt, rtt);
+    } else {
+      this.telemetry.recordDeviceHeard(addr, heardAt);
+    }
   }
 
   /**
@@ -390,6 +423,9 @@ export class ASyncTCPService implements TCPCallback {
     if (authed) {
       const label = '0x' + opcode.toString(16).padStart(2, '0');
       if (!this.checkSessionIpPin(client, index, label)) return;
+      // Any authenticated inbound data refreshes lastHeard (keepalive replies
+      // also bump answered/RTT counters below).
+      this.noteInboundActivity(client, opcode === 0x06);
     }
 
     switch (opcode) {
@@ -602,6 +638,7 @@ export class ASyncTCPService implements TCPCallback {
         return;
       }
       case 0x06:
+        // Keepalive reply — activity already recorded above when authed.
         return;
       default:
         this.dropUnauth(client, index, 'unknown opcode 0x' + opcode.toString(16));
@@ -642,7 +679,13 @@ export class ASyncTCPService implements TCPCallback {
       console.log('Disconnect: #' + index, 'reason:', reason);
       const addr = client.getAddress()?.toLowerCase();
       if (addr) {
-        this.telemetry.recordDeviceDisconnect(addr, reason, client.getRemoteIp());
+        const ka = client.getKeepaliveStats();
+        this.telemetry.recordDeviceDisconnect(addr, reason, client.getRemoteIp(), {
+          lastHeard: client.getLastHeard(),
+          keepalivesSent: ka.keepalivesSent,
+          keepalivesAnswered: ka.keepalivesAnswered,
+          lastRttMs: ka.lastRttMs,
+        });
         try {
           FirmwareService.getInstance().markRevokeDisconnectedAfterDelivery(addr);
         } catch {
@@ -706,18 +749,26 @@ export class ASyncTCPService implements TCPCallback {
     return sb.join('');
   }
 
-  getConnectedDevices(): Array<{ address: string; project?: string; semver?: string; firmwareVersion?: string }> {
-    const devices: Array<{ address: string; project?: string; semver?: string; firmwareVersion?: string }> = [];
+  getConnectedDevices(): ConnectedDeviceInfo[] {
+    const devices: ConnectedDeviceInfo[] = [];
     
     for (const [address, index] of this.clientMap) {
       const client = this.clientIndexList.get(index);
       if (!client || !client.isAlive()) continue;
+      const ka = client.getKeepaliveStats();
       
       devices.push({
         address,
+        protocol: 'TCP',
         project: client.getFirmwareProject(),
         semver: client.getFirmwareSemver(),
         firmwareVersion: client.getFirmwareVersion(),
+        sessionStart: client.getSessionStart(),
+        lastHeard: client.getLastHeard(),
+        keepalivesSent: ka.keepalivesSent,
+        keepalivesAnswered: ka.keepalivesAnswered,
+        lastRttMs: ka.lastRttMs,
+        avgRttMs: ka.avgRttMs,
       });
     }
     
