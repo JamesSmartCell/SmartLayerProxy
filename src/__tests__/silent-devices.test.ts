@@ -226,7 +226,8 @@ describe('Silent Device Detection', () => {
       telemetry.recordKeepaliveAnswered(device, Date.now(), 50);
 
       const before = telemetry.getEvents({ device, limit: 100 });
-      expect(before.events.every(e => e.eventType !== 'keepalive')).toBe(true);
+      // Keepalive activity must not create device_events rows — only connect so far.
+      expect(before.events.map(e => e.eventType)).toEqual(['connect']);
 
       const stats = telemetry.getSessionKeepaliveStats(device);
       expect(stats?.keepalivesSent).toBe(2);
