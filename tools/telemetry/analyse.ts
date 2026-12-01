@@ -96,9 +96,11 @@ interface SilentDevice {
   address: string;
   firstSeen: number;
   lastSeen: number;
+  lastHeard?: number;
   lastFirmwareVersion?: string;
   lastDisconnectReason?: string;
   medianReconnectGapMs?: number;
+  medianSessionDurationMs?: number;
   silentDurationMs: number;
   expectedReconnectMs: number;
   lastEvents: Event[];
@@ -112,6 +114,9 @@ interface SilentDevice {
     lastFailureStage?: string;
   };
   retired: boolean;
+  lastSessionKeepalivesSent?: number;
+  lastSessionKeepalivesAnswered?: number;
+  lastRttMs?: number;
 }
 
 interface SilentDeviceAnalysis {
@@ -500,7 +505,15 @@ function generateMarkdownReport(
         const dev = analysis.device;
         md += `### 🔴 \`${dev.address}\`\n\n`;
         md += `**Silent for:** ${analysis.silentDays.toFixed(1)} days (expected reconnect: ${(dev.expectedReconnectMs / 1000 / 60).toFixed(0)} minutes)\n\n`;
-        md += `**Last seen:** ${new Date(dev.lastSeen).toISOString()}\n\n`;
+        md += `**Last heard:** ${new Date(dev.lastHeard ?? dev.lastSeen).toISOString()}\n\n`;
+        if (dev.lastHeard && dev.lastHeard !== dev.lastSeen) {
+          md += `**Last connect:** ${new Date(dev.lastSeen).toISOString()}\n\n`;
+        }
+        if (dev.lastSessionKeepalivesSent != null || dev.lastSessionKeepalivesAnswered != null) {
+          md += `**Last session keepalives:** sent=${dev.lastSessionKeepalivesSent ?? '?'} answered=${dev.lastSessionKeepalivesAnswered ?? '?'}`;
+          if (dev.lastRttMs != null) md += ` lastRtt=${dev.lastRttMs}ms`;
+          md += '\n\n';
+        }
         
         if (dev.lastFirmwareVersion) {
           md += `**Last firmware:** ${dev.lastFirmwareVersion}\n\n`;

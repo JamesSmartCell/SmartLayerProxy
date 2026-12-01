@@ -67,7 +67,12 @@ export interface DeviceMetrics {
   disconnectsByReason: Record<DisconnectReason, number>;
   medianReconnectTime?: number;
   p95ReconnectTime?: number;
+  medianSessionDurationMs?: number;
   firmwareVersion?: string;
+  lastHeard?: number;
+  keepalivesSent?: number;
+  keepalivesAnswered?: number;
+  lastRttMs?: number;
 }
 
 export interface DeviceDiagnostics {
@@ -88,14 +93,43 @@ export interface SilentDevice {
   address: string;
   firstSeen: number;
   lastSeen: number;
+  /** Last inbound activity (connect/API/keepalive); falls back to lastSeen. */
+  lastHeard: number;
   lastFirmwareVersion?: string;
   lastDisconnectReason?: DisconnectReason;
   medianReconnectGapMs?: number;
+  /** Typical observed session length (connect→disconnect); informs expected silence. */
+  medianSessionDurationMs?: number;
   silentDurationMs: number;
   expectedReconnectMs: number;
   lastEvents: DeviceEvent[];
   lastDiagnostics?: DeviceDiagnostics;
   retired: boolean;
+  /** Aggregated keepalive totals from the last completed session (if any). */
+  lastSessionKeepalivesSent?: number;
+  lastSessionKeepalivesAnswered?: number;
+  lastRttMs?: number;
+}
+
+export interface LiveConnectionInfo {
+  address: string;
+  protocol: 'TCP' | 'UDP';
+  sessionStart: number;
+  lastHeard: number;
+  keepalivesSent: number;
+  keepalivesAnswered: number;
+  lastRttMs?: number;
+  avgRttMs?: number;
+  project?: string;
+  semver?: string;
+  firmwareVersion?: string;
+}
+
+export interface SessionKeepaliveSnapshot {
+  lastHeard?: number;
+  keepalivesSent?: number;
+  keepalivesAnswered?: number;
+  lastRttMs?: number;
 }
 
 export interface SystemMetrics {
@@ -113,7 +147,18 @@ interface SessionInfo {
   protocol: 'UDP' | 'TCP';
   ipAddress?: string;
   firmwareVersion?: string;
+  lastHeard: number;
+  keepalivesSent: number;
+  keepalivesAnswered: number;
+  lastRttMs?: number;
+  rttSumMs: number;
+  rttSamples: number;
+  /** Last time last_heard was flushed to SQLite (throttle writes). */
+  lastHeardPersistedAt: number;
 }
+
+/** Persist last_heard at most once per minute per device (keepalives are ~2 min). */
+const LAST_HEARD_PERSIST_INTERVAL_MS = 60 * 1000;
 
 export class TelemetryService {
   private static instance: TelemetryService;
@@ -237,6 +282,29 @@ export class TelemetryService {
       console.log('[Telemetry] Migrating schema: adding device_diagnostics.ip_address');
       this.db.exec('ALTER TABLE device_diagnostics ADD COLUMN ip_address TEXT');
     }
+
+    // device_registry: lastHeard + per-session keepalive aggregates (not per-keepalive events)
+    const regColumns = this.db.prepare('PRAGMA table_info(device_registry)').all() as Array<{ name: string }>;
+    const regNames = new Set(regColumns.map((c) => c.name));
+    const registryExtras: Array<{ name: string; type: string }> = [
+      { name: 'last_heard', type: 'INTEGER' },
+      { name: 'last_session_keepalives_sent', type: 'INTEGER' },
+      { name: 'last_session_keepalives_answered', type: 'INTEGER' },
+      { name: 'last_rtt_ms', type: 'INTEGER' },
+    ];
+    for (const col of registryExtras) {
+      if (!regNames.has(col.name)) {
+        console.log(`[Telemetry] Migrating schema: adding device_registry.${col.name}`);
+        this.db.exec(`ALTER TABLE device_registry ADD COLUMN ${col.name} ${col.type}`);
+      }
+    }
+
+    // Backfill last_heard from last_seen when missing (pre-migration rows).
+    this.db.exec(`
+      UPDATE device_registry
+      SET last_heard = last_seen
+      WHERE last_heard IS NULL AND last_seen IS NOT NULL
+    `);
   }
 
   private startCleanupSchedule(): void {
@@ -261,6 +329,12 @@ export class TelemetryService {
       protocol,
       ipAddress,
       firmwareVersion,
+      lastHeard: now,
+      keepalivesSent: 0,
+      keepalivesAnswered: 0,
+      rttSumMs: 0,
+      rttSamples: 0,
+      lastHeardPersistedAt: now,
     });
 
     const stmt = this.db.prepare(`
@@ -269,26 +343,110 @@ export class TelemetryService {
     `);
     stmt.run(now, normalized, protocol, ipAddress || null, firmwareVersion || null);
 
-    this.updateDeviceRegistry(normalized, now);
+    this.updateDeviceRegistry(normalized, now, now);
   }
 
-  private updateDeviceRegistry(device: string, timestamp: number): void {
+  private updateDeviceRegistry(device: string, lastSeen: number, lastHeard?: number): void {
     const existing = this.db.prepare('SELECT * FROM device_registry WHERE device = ?').get(device) as any;
+    const heard = lastHeard ?? lastSeen;
     
     if (existing) {
-      this.db.prepare('UPDATE device_registry SET last_seen = ? WHERE device = ?').run(timestamp, device);
+      this.db.prepare(
+        'UPDATE device_registry SET last_seen = ?, last_heard = ? WHERE device = ?'
+      ).run(lastSeen, heard, device);
     } else {
-      this.db.prepare('INSERT INTO device_registry (device, first_seen, last_seen, retired) VALUES (?, ?, ?, 0)')
-        .run(device, timestamp, timestamp);
+      this.db.prepare(
+        'INSERT INTO device_registry (device, first_seen, last_seen, last_heard, retired) VALUES (?, ?, ?, ?, 0)'
+      ).run(device, lastSeen, lastSeen, heard);
     }
   }
 
-  recordDeviceDisconnect(address: string, reason: DisconnectReason, ipAddress?: string): void {
+  private persistLastHeard(device: string, lastHeard: number): void {
+    const existing = this.db.prepare('SELECT device FROM device_registry WHERE device = ?').get(device);
+    if (existing) {
+      this.db.prepare('UPDATE device_registry SET last_heard = ? WHERE device = ?').run(lastHeard, device);
+    } else {
+      this.db.prepare(
+        'INSERT INTO device_registry (device, first_seen, last_seen, last_heard, retired) VALUES (?, ?, ?, ?, 0)'
+      ).run(device, lastHeard, lastHeard, lastHeard);
+    }
+  }
+
+  /**
+   * Record that inbound data was received from a device (any opcode).
+   * Updates in-memory lastHeard always; persists to SQLite on a throttle so
+   * keepalives do not spam the store.
+   */
+  recordDeviceHeard(address: string, heardAt: number = Date.now(), forcePersist = false): void {
+    const normalized = address.toLowerCase();
+    const session = this.activeSessions.get(normalized);
+    if (session) {
+      if (heardAt >= session.lastHeard) {
+        session.lastHeard = heardAt;
+      }
+      const due =
+        forcePersist ||
+        heardAt - session.lastHeardPersistedAt >= LAST_HEARD_PERSIST_INTERVAL_MS;
+      if (due) {
+        this.persistLastHeard(normalized, session.lastHeard);
+        session.lastHeardPersistedAt = heardAt;
+      }
+      return;
+    }
+
+    // No active session map entry (e.g. after process nuance) — still bump registry.
+    this.persistLastHeard(normalized, heardAt);
+  }
+
+  recordKeepaliveSent(address: string): void {
+    const normalized = address.toLowerCase();
+    const session = this.activeSessions.get(normalized);
+    if (session) {
+      session.keepalivesSent++;
+    }
+  }
+
+  recordKeepaliveAnswered(address: string, heardAt: number = Date.now(), rttMs?: number): void {
+    const normalized = address.toLowerCase();
+    const session = this.activeSessions.get(normalized);
+    if (session) {
+      session.keepalivesAnswered++;
+      if (rttMs !== undefined && Number.isFinite(rttMs) && rttMs >= 0) {
+        session.lastRttMs = rttMs;
+        session.rttSumMs += rttMs;
+        session.rttSamples++;
+      }
+    }
+    this.recordDeviceHeard(normalized, heardAt);
+  }
+
+  getSessionKeepaliveStats(address: string): SessionKeepaliveSnapshot | undefined {
+    const session = this.activeSessions.get(address.toLowerCase());
+    if (!session) return undefined;
+    return {
+      lastHeard: session.lastHeard,
+      keepalivesSent: session.keepalivesSent,
+      keepalivesAnswered: session.keepalivesAnswered,
+      lastRttMs: session.lastRttMs,
+    };
+  }
+
+  recordDeviceDisconnect(
+    address: string,
+    reason: DisconnectReason,
+    ipAddress?: string,
+    keepaliveSnapshot?: SessionKeepaliveSnapshot
+  ): void {
     const normalized = address.toLowerCase();
     const now = Date.now();
 
     const session = this.activeSessions.get(normalized);
     const ip = ipAddress || session?.ipAddress;
+    const lastHeard = keepaliveSnapshot?.lastHeard ?? session?.lastHeard ?? now;
+    const kaSent = keepaliveSnapshot?.keepalivesSent ?? session?.keepalivesSent ?? 0;
+    const kaAnswered = keepaliveSnapshot?.keepalivesAnswered ?? session?.keepalivesAnswered ?? 0;
+    const lastRtt = keepaliveSnapshot?.lastRttMs ?? session?.lastRttMs;
+
     this.activeSessions.delete(normalized);
 
     const stmt = this.db.prepare(`
@@ -296,6 +454,19 @@ export class TelemetryService {
       VALUES (?, ?, 'disconnect', ?, ?)
     `);
     stmt.run(now, normalized, reason, ip || null);
+
+    // Flush session keepalive aggregates + final lastHeard (one write per session).
+    const existing = this.db.prepare('SELECT device FROM device_registry WHERE device = ?').get(normalized);
+    if (existing) {
+      this.db.prepare(`
+        UPDATE device_registry
+        SET last_heard = ?,
+            last_session_keepalives_sent = ?,
+            last_session_keepalives_answered = ?,
+            last_rtt_ms = ?
+        WHERE device = ?
+      `).run(lastHeard, kaSent, kaAnswered, lastRtt ?? null, normalized);
+    }
   }
 
   recordApiCall(
@@ -315,6 +486,9 @@ export class TelemetryService {
       VALUES (?, ?, 'api_call', ?, ?, ?, ?)
     `);
     stmt.run(now, normalized, method, success ? 1 : 0, responseTimeMs, ip || null);
+
+    // API traffic is inbound activity for the device session.
+    this.recordDeviceHeard(normalized, now);
   }
 
   recordFirmwareNotify(
@@ -489,13 +663,16 @@ export class TelemetryService {
 
     let totalSessionDuration = 0;
     const reconnectTimes: number[] = [];
+    const sessionDurations: number[] = [];
 
     for (let i = 0; i < connects.length; i++) {
       const connectTime = connects[i].timestamp;
       const nextDisconnect = disconnects.find(d => d.timestamp > connectTime);
       
       if (nextDisconnect) {
-        totalSessionDuration += nextDisconnect.timestamp - connectTime;
+        const duration = nextDisconnect.timestamp - connectTime;
+        totalSessionDuration += duration;
+        if (duration > 0) sessionDurations.push(duration);
       } else if (this.activeSessions.has(normalized)) {
         totalSessionDuration += Date.now() - connectTime;
       }
@@ -521,6 +698,11 @@ export class TelemetryService {
       ? reconnectTimes[Math.floor(reconnectTimes.length * 0.95)]
       : undefined;
 
+    sessionDurations.sort((a, b) => a - b);
+    const medianSessionDurationMs = sessionDurations.length > 0
+      ? sessionDurations[Math.floor(sessionDurations.length / 2)]
+      : undefined;
+
     const protocol = connects.length > 0
       ? (connects.some(c => c.protocol === 'UDP') && connects.some(c => c.protocol === 'TCP')
         ? 'BOTH'
@@ -528,6 +710,10 @@ export class TelemetryService {
       : 'UDP';
 
     const latestConnect = connects[connects.length - 1];
+    const session = this.activeSessions.get(normalized);
+    const registry = this.db.prepare(
+      'SELECT last_heard, last_session_keepalives_sent, last_session_keepalives_answered, last_rtt_ms FROM device_registry WHERE device = ?'
+    ).get(normalized) as any;
 
     return {
       address: normalized,
@@ -546,7 +732,12 @@ export class TelemetryService {
       disconnectsByReason,
       medianReconnectTime,
       p95ReconnectTime,
+      medianSessionDurationMs,
       firmwareVersion: latestConnect?.firmware_version,
+      lastHeard: session?.lastHeard ?? registry?.last_heard ?? undefined,
+      keepalivesSent: session?.keepalivesSent ?? registry?.last_session_keepalives_sent ?? undefined,
+      keepalivesAnswered: session?.keepalivesAnswered ?? registry?.last_session_keepalives_answered ?? undefined,
+      lastRttMs: session?.lastRttMs ?? registry?.last_rtt_ms ?? undefined,
     };
   }
 
@@ -726,35 +917,64 @@ export class TelemetryService {
     return row || undefined;
   }
 
+  /**
+   * Devices expected to reconnect that have neither a live socket nor recent
+   * inbound activity (lastHeard).
+   *
+   * A device is silent only when:
+   * 1. It is NOT in liveAddresses (currently connected TCP/UDP), AND
+   * 2. lastHeard is older than expectedReconnect.
+   *
+   * expectedReconnect blends historical reconnect gaps with observed session
+   * length so long-lived keepalive sessions are not judged only by connect time.
+   */
   getSilentDevices(options: {
     cadenceMultiplier?: number;
     minSilenceMs?: number;
     includeRetired?: boolean;
+    /** Lowercase device addresses with a live TCP/UDP session right now. */
+    liveAddresses?: Set<string> | string[];
   } = {}): SilentDevice[] {
     const {
       cadenceMultiplier = 3,
       minSilenceMs = 15 * 60 * 1000,
       includeRetired = false,
+      liveAddresses,
     } = options;
+
+    const liveSet = new Set(
+      (liveAddresses ? [...liveAddresses] : []).map((a) => a.toLowerCase())
+    );
 
     const now = Date.now();
     const devices: SilentDevice[] = [];
 
     const registryFilter = includeRetired ? '' : 'WHERE retired = 0';
     const registryDevices = this.db.prepare(`
-      SELECT device, first_seen, last_seen, retired FROM device_registry ${registryFilter}
+      SELECT device, first_seen, last_seen, last_heard, retired,
+             last_session_keepalives_sent, last_session_keepalives_answered, last_rtt_ms
+      FROM device_registry ${registryFilter}
     `).all() as any[];
 
     for (const reg of registryDevices) {
       const device = reg.device;
+
+      // Live sockets are never silent — even if last connect event is old.
+      if (liveSet.has(device)) continue;
+
+      const session = this.activeSessions.get(device);
       const lastSeen = reg.last_seen;
-      const silentDurationMs = now - lastSeen;
+      const lastHeard: number =
+        session?.lastHeard ??
+        reg.last_heard ??
+        lastSeen ??
+        0;
+      const silentDurationMs = now - lastHeard;
 
       const metrics = this.getDeviceMetrics(device);
       if (!metrics) continue;
 
-      const medianGap = metrics.medianReconnectTime || 0;
-      const expectedReconnect = Math.max(medianGap * cadenceMultiplier, minSilenceMs);
+      const expectedReconnect = this.computeExpectedReconnectMs(metrics, cadenceMultiplier, minSilenceMs);
 
       if (silentDurationMs > expectedReconnect) {
         const lastDisconnect = this.db.prepare(`
@@ -780,9 +1000,11 @@ export class TelemetryService {
           address: device,
           firstSeen: reg.first_seen,
           lastSeen: lastSeen,
+          lastHeard,
           lastFirmwareVersion: metrics.firmwareVersion || undefined,
           lastDisconnectReason: lastDisconnect?.disconnect_reason,
-          medianReconnectGapMs: medianGap || undefined,
+          medianReconnectGapMs: metrics.medianReconnectTime || undefined,
+          medianSessionDurationMs: metrics.medianSessionDurationMs,
           silentDurationMs,
           expectedReconnectMs: expectedReconnect,
           lastEvents: lastEvents.map(e => ({
@@ -791,11 +1013,34 @@ export class TelemetryService {
           })),
           lastDiagnostics,
           retired: reg.retired === 1,
+          lastSessionKeepalivesSent: reg.last_session_keepalives_sent ?? undefined,
+          lastSessionKeepalivesAnswered: reg.last_session_keepalives_answered ?? undefined,
+          lastRttMs: session?.lastRttMs ?? reg.last_rtt_ms ?? undefined,
         });
       }
     }
 
     return devices.sort((a, b) => b.silentDurationMs - a.silentDurationMs);
+  }
+
+  /**
+   * Expected silence threshold before a device is flagged.
+   *
+   * Silence is measured from lastHeard (any inbound, including keepalive
+   * replies), not from the last connect event. Threshold is
+   * max(medianReconnectGap × cadenceMultiplier, minSilenceMs).
+   *
+   * Long keepalive sessions no longer inflate silentDuration via stale
+   * connect timestamps; live sockets are excluded by the caller.
+   */
+  computeExpectedReconnectMs(
+    metrics: Pick<DeviceMetrics, 'medianReconnectTime'>,
+    cadenceMultiplier: number = 3,
+    minSilenceMs: number = 15 * 60 * 1000
+  ): number {
+    const medianGap = metrics.medianReconnectTime || 0;
+    const fromReconnectGap = medianGap > 0 ? medianGap * cadenceMultiplier : 0;
+    return Math.max(fromReconnectGap, minSilenceMs);
   }
 
   markDeviceRetired(address: string, retired: boolean, notes?: string): void {
@@ -809,9 +1054,9 @@ export class TelemetryService {
     } else {
       const now = Date.now();
       const stmt = this.db.prepare(
-        'INSERT INTO device_registry (device, retired, notes, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)'
+        'INSERT INTO device_registry (device, retired, notes, first_seen, last_seen, last_heard) VALUES (?, ?, ?, ?, ?, ?)'
       );
-      stmt.run(normalized, retired ? 1 : 0, notes || null, now, now);
+      stmt.run(normalized, retired ? 1 : 0, notes || null, now, now, now);
     }
   }
 

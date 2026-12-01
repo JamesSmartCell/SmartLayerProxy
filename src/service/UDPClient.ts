@@ -138,6 +138,9 @@ export class UDPClient {
           const payloadString = payload.subarray(1, 1024).toString('utf-8');
           log(address, `RCV Message: 0x${rcvSessionToken.toString('hex')}`);
           if (thisClient) {
+            thisClient.noteHeard(false);
+            const eth = thisClient.getEthAddress()?.toLowerCase();
+            if (eth) this.telemetry.recordDeviceHeard(eth);
             log(address, `Receive: MethodId: ${methodId} : ${payloadString} Client #${thisClient.getSessionTokenStr()}`);
             thisClient.setResponse(methodId, payloadString);
           } else {
@@ -149,6 +152,12 @@ export class UDPClient {
         case CLIENT_PING:
           if (!thisClient) break;
           thisClient.port = port;
+          // UDP keepalive is client-initiated: count the ping as answered activity.
+          thisClient.noteHeard(true);
+          {
+            const eth = thisClient.getEthAddress()?.toLowerCase();
+            if (eth) this.telemetry.recordKeepaliveAnswered(eth);
+          }
           this.sendPacketToClient(thisClient, PONG, thisClient.getSessionToken(), rcvSessionToken);
           log(address, `PING -> PONG (0x${rcvSessionToken.toString('hex')})`);
           break;

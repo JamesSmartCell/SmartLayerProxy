@@ -2,8 +2,10 @@ import * as net from 'net';
 import { MultiValueMap } from '../types';
 import { normalizeIp } from '../util/ip';
 import { formatConnectionIpLog } from '../util/ipPin';
+import { DEFAULT_TCP_CONNECTION_CLEANUP_MS } from '../config';
 
-export const CONNECTION_CLEANUP_TIME = 8 * 60 * 1000;
+/** @deprecated Prefer config.tcpConnectionCleanupMs; kept as the default constant. */
+export const CONNECTION_CLEANUP_TIME = DEFAULT_TCP_CONNECTION_CLEANUP_MS;
 export const MAX_TCP_PACKET = 4096;
 
 export function normalizeRemoteIp(ip: string | undefined | null): string {
@@ -15,9 +17,19 @@ export interface TCPCallback {
   disconnect(index: number, reason: 'client_close' | 'socket_error' | 'terminated'): void;
 }
 
+export interface KeepaliveStats {
+  keepalivesSent: number;
+  keepalivesAnswered: number;
+  lastRttMs?: number;
+  avgRttMs?: number;
+  pendingKeepaliveAt?: number;
+}
+
 export class TCPClient {
   private socket: net.Socket;
-  private lastConnection: number;
+  /** Last inbound data (any opcode, including keepalive replies). */
+  private lastHeard: number;
+  private sessionStart: number;
   private running = false;
   private serverCallback: TCPCallback;
   private address = '';
@@ -33,14 +45,29 @@ export class TCPClient {
   private firmwareVersion?: string;
   private firmwareProject?: string;
   private firmwareSemver?: string;
+  private cleanupMs: number;
 
-  constructor(socket: net.Socket, callback: TCPCallback, index: number) {
+  private keepalivesSent = 0;
+  private keepalivesAnswered = 0;
+  private pendingKeepaliveAt?: number;
+  private lastRttMs?: number;
+  private rttSumMs = 0;
+  private rttSamples = 0;
+
+  constructor(
+    socket: net.Socket,
+    callback: TCPCallback,
+    index: number,
+    cleanupMs: number = CONNECTION_CLEANUP_TIME
+  ) {
     this.socket = socket;
-    this.lastConnection = Date.now();
+    this.lastHeard = Date.now();
+    this.sessionStart = Date.now();
     this.serverCallback = callback;
     this.clientIndex = index;
     this.peerIp = normalizeRemoteIp(socket.remoteAddress);
     this.remoteIp = this.peerIp;
+    this.cleanupMs = cleanupMs > 0 ? cleanupMs : CONNECTION_CLEANUP_TIME;
   }
 
   /**
@@ -114,7 +141,7 @@ export class TCPClient {
         const dump = dumpBuffer.toString('hex') + suffix;
         console.log('  -->', dump, ipLog);
         this.isWaitingForResponse = false;
-        this.lastConnection = Date.now();
+        this.lastHeard = Date.now();
         this.serverCallback.receivedMessage(this.clientIndex, buffer);
         buffer = Buffer.alloc(0);
       } catch (err) {
@@ -140,12 +167,21 @@ export class TCPClient {
     }
   }
 
+  /** @deprecated Use getLastHeard() — kept for existing call sites. */
   getLastConnection(): number {
-    return this.lastConnection;
+    return this.lastHeard;
+  }
+
+  getLastHeard(): number {
+    return this.lastHeard;
+  }
+
+  getSessionStart(): number {
+    return this.sessionStart;
   }
 
   hasTimedOut(): boolean {
-    return Date.now() - this.lastConnection > CONNECTION_CLEANUP_TIME;
+    return Date.now() - this.lastHeard > this.cleanupMs;
   }
 
   isAlive(): boolean {
@@ -157,7 +193,18 @@ export class TCPClient {
   }
 
   setAddress(addr: string): void {
+    const wasEmpty = !this.address;
     this.address = addr;
+    // Session identity starts at first successful login on this socket.
+    if (wasEmpty && addr) {
+      this.sessionStart = Date.now();
+      this.keepalivesSent = 0;
+      this.keepalivesAnswered = 0;
+      this.pendingKeepaliveAt = undefined;
+      this.lastRttMs = undefined;
+      this.rttSumMs = 0;
+      this.rttSamples = 0;
+    }
   }
 
   getAddress(): string {
@@ -190,6 +237,39 @@ export class TCPClient {
     return this.challenge;
   }
 
+  getKeepaliveStats(): KeepaliveStats {
+    return {
+      keepalivesSent: this.keepalivesSent,
+      keepalivesAnswered: this.keepalivesAnswered,
+      lastRttMs: this.lastRttMs,
+      avgRttMs: this.rttSamples > 0 ? this.rttSumMs / this.rttSamples : undefined,
+      pendingKeepaliveAt: this.pendingKeepaliveAt,
+    };
+  }
+
+  /**
+   * Record that a 0x06 keepalive was written. RTT is measured until the next
+   * keepalive reply (or cleared on timeout/disconnect).
+   */
+  markKeepaliveSent(): void {
+    this.keepalivesSent++;
+    this.pendingKeepaliveAt = Date.now();
+  }
+
+  /** Record a 0x06 reply from the device; returns RTT when a send was pending. */
+  markKeepaliveAnswered(): number | undefined {
+    this.keepalivesAnswered++;
+    let rtt: number | undefined;
+    if (this.pendingKeepaliveAt !== undefined) {
+      rtt = Math.max(0, Date.now() - this.pendingKeepaliveAt);
+      this.lastRttMs = rtt;
+      this.rttSumMs += rtt;
+      this.rttSamples++;
+      this.pendingKeepaliveAt = undefined;
+    }
+    return rtt;
+  }
+
   sendKeepAlive(): void {
     try {
       this.socket.setNoDelay(true);
@@ -197,6 +277,7 @@ export class TCPClient {
       msg[0] = 0x06;
       this.challenge.copy(msg, 1);
       this.socket.write(msg);
+      this.markKeepaliveSent();
     } catch {
       // ignore
     }

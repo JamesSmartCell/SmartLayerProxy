@@ -36,6 +36,7 @@ describe('Telemetry API', () => {
       getDeviceAddress: vi.fn(),
       handleDeviceConnection: vi.fn(),
       getLoginChallenge: vi.fn(),
+      getConnectedDevices: vi.fn().mockReturnValue([]),
     } as any;
     
     app.use('/api', createRouter(mockService, mockTcpService));
@@ -337,6 +338,38 @@ describe('Telemetry API', () => {
     });
   });
 
+  describe('GET /api/telemetry/devices/connected', () => {
+    it('should require auth', async () => {
+      await request(app)
+        .get('/api/telemetry/devices/connected')
+        .expect(401);
+    });
+
+    it('should return live connections with keepalive fields', async () => {
+      const now = Date.now();
+      const response = await request(app)
+        .get('/api/telemetry/devices/connected')
+        .set('Authorization', `Bearer ${TEST_API_KEY}`)
+        .expect(200);
+
+      expect(response.body).toHaveProperty('devices');
+      expect(response.body).toHaveProperty('count');
+      expect(response.body).toHaveProperty('serverTime');
+      expect(Array.isArray(response.body.devices)).toBe(true);
+      expect(response.body.count).toBe(0);
+      expect(now).toBeLessThanOrEqual(response.body.serverTime);
+    });
+
+    it('should not be caught by :address route', async () => {
+      const response = await request(app)
+        .get('/api/telemetry/devices/connected')
+        .set('Authorization', `Bearer ${TEST_API_KEY}`)
+        .expect(200);
+
+      expect(response.body.error).not.toBe('Device not found');
+    });
+  });
+
   describe('GET /api/telemetry/devices/silent', () => {
     it('should return 200 for silent devices endpoint', async () => {
       const response = await request(app)
@@ -347,6 +380,7 @@ describe('Telemetry API', () => {
       expect(response.body).toHaveProperty('devices');
       expect(response.body).toHaveProperty('params');
       expect(response.body).toHaveProperty('serverTime');
+      expect(response.body).toHaveProperty('liveConnectedCount');
       expect(Array.isArray(response.body.devices)).toBe(true);
     });
 

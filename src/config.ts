@@ -4,10 +4,19 @@ import { parseTrustedProxies } from './util/ip';
 import { parseIpPinMode, type IpPinMode } from './util/ipPin';
 import type { ProxyProtocolUntrustedAction } from './util/proxyProtocol';
 
+/** Default: server 0x06 keepalive every 2 minutes (Web3E TcpBridge times out at 5/15 min). */
+export const DEFAULT_TCP_KEEPALIVE_INTERVAL_MS = 2 * 60 * 1000;
+/** Default: drop TCP session after 8 minutes without inbound data. */
+export const DEFAULT_TCP_CONNECTION_CLEANUP_MS = 8 * 60 * 1000;
+
 export interface Config {
   serverPort: number;
   udpPort: number;
   tcpPort: number;
+  /** Interval between server→device 0x06 keepalives (ms). */
+  tcpKeepaliveIntervalMs: number;
+  /** Drop TCP clients with no inbound data for this long (ms). */
+  tcpConnectionCleanupMs: number;
   telemetryDbPath: string;
   telemetryRetentionDays: number;
   telemetryApiKey?: string;
@@ -75,6 +84,12 @@ function parseAddressList(value?: string): string[] {
   return value.split(',').map(a => a.trim()).filter(a => a.length > 0);
 }
 
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  if (!value) return fallback;
+  const n = parseInt(value, 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 export function loadConfig(): Config {
   const props = loadProperties();
   const telemetryDbPath = process.env.TELEMETRY_DB_PATH || props['telemetry.db.path'] || './data/telemetry.db';
@@ -82,6 +97,14 @@ export function loadConfig(): Config {
     serverPort: parseInt(props['server.port'] || '8081', 10),
     udpPort: parseInt(props['udp.port'] || '8083', 10),
     tcpPort: parseInt(props['tcp.port'] || '8082', 10),
+    tcpKeepaliveIntervalMs: parsePositiveInt(
+      process.env.TCP_KEEPALIVE_INTERVAL_MS || props['tcp.keepalive.interval.ms'],
+      DEFAULT_TCP_KEEPALIVE_INTERVAL_MS
+    ),
+    tcpConnectionCleanupMs: parsePositiveInt(
+      process.env.TCP_CONNECTION_CLEANUP_MS || props['tcp.connection.cleanup.ms'],
+      DEFAULT_TCP_CONNECTION_CLEANUP_MS
+    ),
     telemetryDbPath,
     telemetryRetentionDays: parseInt(process.env.TELEMETRY_RETENTION_DAYS || props['telemetry.retention.days'] || '30', 10),
     telemetryApiKey: process.env.TELEMETRY_API_KEY || props['telemetry.api.key'],

@@ -185,4 +185,42 @@ export class ASyncService {
     this.IoTAddrToQueryID.set(ethAddress, val);
     return val;
   }
+
+  /**
+   * Validated UDP sessions currently retained in the address map.
+   * Used by telemetry/diagnostics (addresses) and the public badge (count only).
+   */
+  getConnectedDevices(): Array<{
+    address: string;
+    protocol: 'UDP';
+    sessionStart: number;
+    lastHeard: number;
+    keepalivesSent: number;
+    keepalivesAnswered: number;
+  }> {
+    const devices: Array<{
+      address: string;
+      protocol: 'UDP';
+      sessionStart: number;
+      lastHeard: number;
+      keepalivesSent: number;
+      keepalivesAnswered: number;
+    }> = [];
+
+    for (const [addr, instances] of this.addressToClient) {
+      if (!Array.isArray(instances) || instances.length === 0) continue;
+      const latest = instances[instances.length - 1];
+      if (!latest?.validated) continue;
+      devices.push({
+        address: addr.toLowerCase(),
+        protocol: 'UDP',
+        sessionStart: latest.getSessionStart(),
+        lastHeard: latest.getLastHeard(),
+        keepalivesSent: latest.keepalivesSent,
+        keepalivesAnswered: latest.keepalivesAnswered,
+      });
+    }
+
+    return devices;
+  }
 }
