@@ -1791,6 +1791,7 @@ export function createRouter(service: ASyncService, tcpService: ASyncTCPService)
       r !== 'No device found' &&
       r !== 'Timed out' &&
       r !== 'API send error' &&
+      r !== 'Device busy' &&
       r !== '';
 
     let response: string;
