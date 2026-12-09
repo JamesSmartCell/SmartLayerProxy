@@ -304,9 +304,26 @@ export class TCPClient {
     this.running = false;
   }
 
-  sendMessage(method: string, argMap: MultiValueMap): void {
+  /** True while an API call has been sent and no data has come back yet. */
+  isBusy(): boolean {
+    return this.isWaitingForResponse;
+  }
+
+  /** Give up on the outstanding call (its caller timed out) so the next one can be sent. */
+  clearWaiting(): void {
+    this.isWaitingForResponse = false;
+  }
+
+  /**
+   * Send an API call. Returns false (and sends nothing) if an earlier call is
+   * still waiting for its reply — the device can only answer one at a time.
+   */
+  sendMessage(method: string, argMap: MultiValueMap): boolean {
     try {
-      if (this.isWaitingForResponse) return;
+      if (this.isWaitingForResponse) {
+        console.log('TCP busy, not sending:', method, '#' + this.clientIndex);
+        return false;
+      }
       this.isWaitingForResponse = true;
 
       const chunks: Buffer[] = [];
@@ -332,8 +349,11 @@ export class TCPClient {
         console.warn('TCP write buffered (backpressure) - device may be slow to receive');
       }
       console.log('Create API call:', method, '| TCP TX', msg.length, 'bytes:', msg.toString('hex'));
+      return true;
     } catch (err) {
       console.error('TCP sendMessage error:', err);
+      this.isWaitingForResponse = false;
+      return false;
     }
   }
 }

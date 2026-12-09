@@ -700,7 +700,29 @@ export class ASyncTCPService implements TCPCallback {
     }
   }
 
-  async getResponse(address: string, method: string, argMap: MultiValueMap, _origin: string): Promise<string> {
+  /** Per-device tail of queued API calls (one call in flight per device). */
+  private apiQueue = new Map<string, Promise<unknown>>();
+
+  /**
+   * One API call per device at a time. Without this, a call made while another
+   * is waiting was silently not sent (TCPClient.sendMessage) but still waited
+   * here and returned the *other* call's reply — e.g. checkGarageSigP256 sent
+   * during a getChallenge came back (201) with the challenge, and the door
+   * never saw it.
+   */
+  async getResponse(address: string, method: string, argMap: MultiValueMap, origin: string): Promise<string> {
+    const addrLower = address.toLowerCase();
+    const prev = this.apiQueue.get(addrLower) ?? Promise.resolve();
+    const run = prev.then(() => this.getResponseNow(address, method, argMap, origin));
+    const tail = run.catch(() => undefined);
+    this.apiQueue.set(addrLower, tail);
+    void tail.then(() => {
+      if (this.apiQueue.get(addrLower) === tail) this.apiQueue.delete(addrLower);
+    });
+    return run;
+  }
+
+  private async getResponseNow(address: string, method: string, argMap: MultiValueMap, _origin: string): Promise<string> {
     const addrLower = address.toLowerCase();
     if (!this.clientMap.has(addrLower) && !this.addressToClient.has(addrLower)) {
       const knownAddrs = [...this.clientMap.keys()];
@@ -724,9 +746,13 @@ export class ASyncTCPService implements TCPCallback {
     if (responseList) responseList.length = 0;
 
     console.log('Sending to TCP client #' + idx + ':', method);
-    client.sendMessage(method, argMap);
+    if (!client.sendMessage(method, argMap)) {
+      // Still waiting on a call from before the queue (or a send error):
+      // never hand back someone else's reply.
+      return 'Device busy';
+    }
 
-    const timeout = 30000;
+    const timeout = this.apiTimeoutMs;
     const start = Date.now();
     while (Date.now() - start < timeout) {
       await new Promise((r) => setTimeout(r, 100));
@@ -735,8 +761,13 @@ export class ASyncTCPService implements TCPCallback {
         return list[0];
       }
     }
+    // The reply was lost: free the slot so the next call is actually sent.
+    client.clearWaiting();
     return 'Timed out';
   }
+
+  /** How long one API call waits for the device's reply. */
+  protected apiTimeoutMs = 30000;
 
   async getDeviceAddress(_ipAddress: string): Promise<string> {
     const sb: string[] = ['Devices found on IP address: ', _ipAddress];
@@ -776,19 +807,12 @@ export class ASyncTCPService implements TCPCallback {
   }
 
   async sendApiCallToDevice(address: string, method: string, argMap: MultiValueMap): Promise<void> {
-    const addrLower = address.toLowerCase();
-    const idx = this.clientMap.get(addrLower);
-    if (idx === undefined) return;
-
-    const client = this.clientIndexList.get(idx);
-    if (!client || !client.isAlive()) return;
-
-    client.sendMessage(method, argMap);
+    this.trySendApiCallToDevice(address, method, argMap);
   }
 
   /**
-   * Returns true if the device is currently connected and accepted the write.
-   * Unlike sendApiCallToDevice, this reports whether a live client was found.
+   * Returns true if the device is currently connected and the write was accepted.
+   * False when no live client, or when an earlier call is still waiting for a reply.
    */
   trySendApiCallToDevice(address: string, method: string, argMap: MultiValueMap): boolean {
     const addrLower = address.toLowerCase();
@@ -798,8 +822,7 @@ export class ASyncTCPService implements TCPCallback {
     const client = this.clientIndexList.get(idx);
     if (!client || !client.isAlive()) return false;
 
-    client.sendMessage(method, argMap);
-    return true;
+    return client.sendMessage(method, argMap);
   }
 
   /** Live TCP peer IP for a connected device (after PROXY rewrite when present). */
